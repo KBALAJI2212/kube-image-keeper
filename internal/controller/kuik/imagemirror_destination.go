@@ -29,6 +29,10 @@ func (r *ImageMirrorReconciler) passDue(st *mirrorState, now time.Time) (bool, t
 	interval := r.config.Load().Mirror.DestinationScan.Interval.Duration
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	// An interrupted pass waits for the interval too, rather than running at every reconcile.
+	if wait := st.retryAt.Sub(now); wait > 0 {
+		return false, wait
+	}
 	if st.lastPass.IsZero() {
 		return true, interval
 	}
@@ -64,6 +68,15 @@ func untilTry(im *kuikv1alpha1.ImageMirror, st *mirrorState, now time.Time, next
 	}
 	// The smallest positive RequeueAfter: zero would mean no requeue at all.
 	return min(max(next.Sub(now), time.Nanosecond), nextPass)
+}
+
+// interrupted records that the destination pass of st was interrupted at now: the next one is
+// due after the scan interval, as after a pass that ended.
+func (r *ImageMirrorReconciler) interrupted(st *mirrorState, now time.Time) {
+	interval := r.config.Load().Mirror.DestinationScan.Interval.Duration
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.retryAt = now.Add(interval)
 }
 
 // selfCheck compares the whole desired state of im with its destination, one manifest HEAD per
@@ -135,6 +148,7 @@ func (r *ImageMirrorReconciler) selfCheck(ctx context.Context, im *kuikv1alpha1.
 	maps.DeleteFunc(st.lapped, func(key string, _ bool) bool { return !recopy[key] })
 	st.writeBack = writeBack
 	st.lastPass = now
+	st.retryAt = time.Time{}
 	return now, nil
 }
 
@@ -293,6 +307,3 @@ func destinationHost(path string) string {
 	host, _, _ := strings.Cut(path, "/")
 	return host
 }
-
-// interrupted records that the destination pass of st was interrupted at now.
-func (r *ImageMirrorReconciler) interrupted(st *mirrorState, now time.Time) {}
